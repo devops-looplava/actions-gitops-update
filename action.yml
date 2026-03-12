@@ -1,0 +1,187 @@
+name: "GitOps Update & ArgoCD Sync"
+description: "Update GitOps repository values.yaml with new image tag, update cron tags, and trigger ArgoCD sync"
+inputs:
+  GITOPS_REPO:
+    description: "GitOps GitHub repository (e.g. onoctave/onoctave-gitops-dev)"
+    required: true
+  GITOPS_TOKEN:
+    description: "GitHub PAT for accessing the GitOps repository"
+    required: true
+  REPO:
+    description: "Full GitHub repository of the service (owner/name)"
+    required: true
+  REPO_NAME:
+    description: "Repository short name (auto-derived from REPO if not set)"
+    required: false
+  UPDATED_TAG:
+    description: "New image tag to set in values.yaml"
+    required: true
+  VALUES_FILE:
+    description: "Path to values.yaml relative to the repo root"
+    required: false
+    default: "apps/values/onoctave-values.yaml"
+  ECR_ACCOUNT_ID:
+    description: "ECR account ID for cron tag updates"
+    required: false
+    default: "888577026587"
+  ECR_REGION:
+    description: "ECR region for cron tag updates"
+    required: false
+    default: "us-west-2"
+  PUSH_BRANCH:
+    description: "Branch to push changes to"
+    required: false
+    default: "main"
+  ARGOCD_SERVER:
+    description: "ArgoCD server address"
+    required: false
+    default: "argocd-server.argocd.svc.cluster.local:443"
+  ARGOCD_USERNAME:
+    description: "ArgoCD username"
+    required: false
+    default: "admin"
+  ARGOCD_PASSWORD:
+    description: "ArgoCD password"
+    required: true
+  ARGOCD_APP:
+    description: "ArgoCD application name to sync"
+    required: true
+  ARGOCD_SYNC_DELAY:
+    description: "Seconds to wait between refresh and sync"
+    required: false
+    default: "120"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Checkout GitOps repo
+      uses: actions/checkout@v4
+      with:
+        repository: ${{ inputs.GITOPS_REPO }}
+        token: ${{ inputs.GITOPS_TOKEN }}
+
+    - name: Install yq and configure Git
+      shell: bash
+      run: |
+        sudo curl -sL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o /usr/local/bin/yq
+        sudo chmod +x /usr/local/bin/yq
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+
+    - name: Update service tag in values.yaml
+      shell: bash
+      run: |
+        REPO_NAME="${{ inputs.REPO_NAME }}"
+        if [ -z "$REPO_NAME" ]; then
+          REPO_NAME=$(echo "${{ inputs.REPO }}" | cut -d'/' -f2)
+        fi
+        echo "REPO_NAME: $REPO_NAME"
+
+        # Convert repo name to service name (onoctave-some-service -> someService)
+        SERVICE_NAME=$(echo "$REPO_NAME" | sed 's/^onoctave-//' | sed -r 's/-([a-z])/\U\1/g')
+
+        echo "Repository: $REPO_NAME"
+        echo "Service name in values.yaml: $SERVICE_NAME"
+
+        # Update specific service tag using yq
+        yq eval ".${SERVICE_NAME}.image.tag = \"${{ inputs.UPDATED_TAG }}\"" -i ${{ inputs.VALUES_FILE }}
+
+        # Verify the change
+        echo "Updated tag for ${SERVICE_NAME}:"
+        yq eval ".${SERVICE_NAME}.image.tag" ${{ inputs.VALUES_FILE }}
+
+        echo ""
+        echo "All service tags in values.yaml:"
+        echo "================================================"
+        yq eval '.. | select(has("image")) | .image.tag' ${{ inputs.VALUES_FILE }}
+        echo "================================================"
+
+        echo ""
+        echo "Service tags breakdown:"
+        echo "================================================"
+        yq eval 'to_entries | .[] | select(.value | has("image")) | .key + ": " + .value.image.tag' ${{ inputs.VALUES_FILE }}
+        echo "================================================"
+
+    - name: Commit and push changes
+      shell: bash
+      run: |
+        REPO_NAME="${{ inputs.REPO_NAME }}"
+        if [ -z "$REPO_NAME" ]; then
+          REPO_NAME=$(echo "${{ inputs.REPO }}" | cut -d'/' -f2)
+        fi
+        SERVICE_NAME=$(echo "$REPO_NAME" | sed 's/^onoctave-//' | sed -r 's/-([a-z])/\U\1/g')
+        UPDATED_TAG="${{ inputs.UPDATED_TAG }}"
+
+        if git diff --quiet ${{ inputs.VALUES_FILE }}; then
+          echo "No changes to commit"
+          exit 0
+        fi
+
+        git add ${{ inputs.VALUES_FILE }}
+        git commit -m "chore: update $SERVICE_NAME image tag to $UPDATED_TAG"
+        git push origin ${{ inputs.PUSH_BRANCH }}
+        echo "Changes pushed successfully"
+
+    - name: Update cron tags
+      shell: bash
+      run: |
+        REPO_NAME="${{ inputs.REPO_NAME }}"
+        if [ -z "$REPO_NAME" ]; then
+          REPO_NAME=$(echo "${{ inputs.REPO }}" | cut -d'/' -f2)
+        fi
+        FILE="${{ inputs.VALUES_FILE }}"
+        UPDATED_TAG="${{ inputs.UPDATED_TAG }}"
+
+        if [ ! -f "$FILE" ]; then
+          echo "File $FILE not found, skipping cron tag update"
+          exit 0
+        fi
+
+        cp "$FILE" "${FILE}.backup"
+
+        awk -v sha="$UPDATED_TAG" -v repo="$REPO_NAME" '
+        $0 ~ "repository: ${{ inputs.ECR_ACCOUNT_ID }}\\.dkr\\.ecr\\.${{ inputs.ECR_REGION }}\\.amazonaws\\.com/" repo {
+            print
+            getline
+            if ($0 ~ /tag:/) {
+                match($0, /^[[:space:]]*/)
+                indent = substr($0, RSTART, RLENGTH)
+                print indent "tag: " sha
+                next
+            }
+        }
+        {print}
+        ' "$FILE" > "${FILE}.tmp" && mv "${FILE}.tmp" "$FILE"
+
+        echo "Updated cron tags for $REPO_NAME"
+
+        git add "$FILE"
+        git commit -m "chore: update $REPO_NAME cron image tags to $UPDATED_TAG" || echo "No cron tag changes to commit"
+        git push origin ${{ inputs.PUSH_BRANCH }} || true
+
+    - name: ArgoCD login and sync
+      shell: bash
+      run: |
+        # Install argocd CLI if not already available
+        if ! command -v argocd &> /dev/null; then
+          curl -sSL -o argocd https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+          chmod +x argocd
+          sudo mv argocd /usr/local/bin/argocd
+        fi
+
+        # Login to Argo CD
+        argocd login "${{ inputs.ARGOCD_SERVER }}" \
+          --username "${{ inputs.ARGOCD_USERNAME }}" \
+          --password "${{ inputs.ARGOCD_PASSWORD }}" \
+          --insecure
+
+        echo "Hard refresh..."
+        argocd app get ${{ inputs.ARGOCD_APP }} --hard-refresh
+
+        echo "Waiting ${{ inputs.ARGOCD_SYNC_DELAY }}s for refresh to propagate..."
+        sleep ${{ inputs.ARGOCD_SYNC_DELAY }}
+
+        echo "Syncing..."
+        argocd app sync ${{ inputs.ARGOCD_APP }} \
+          --prune \
+          --force
